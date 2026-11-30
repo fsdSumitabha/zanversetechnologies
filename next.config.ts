@@ -116,6 +116,17 @@ const nextConfig: NextConfig = {
      a build is where this has to be decided. */
   env: {
     NEXT_PUBLIC_LEADS_READY: process.env.SMTP_USER && process.env.SMTP_PASS ? "true" : "false",
+    /* The same for the newsletter band (lib/newsletter.ts): shown when the
+       build can see zan-workspace's base URL and the key to call it with, in
+       a dry run (ZAN_WORKSPACE_DRY_RUN=true), and always in development. In
+       the last two a sign-up is logged and not sent
+       (server/config/workspace.ts). */
+    NEXT_PUBLIC_NEWSLETTER_READY:
+      (process.env.ZAN_WORKSPACE_URL?.trim() && process.env.ZAN_WORKSPACE_API_KEY?.trim()) ||
+      process.env.ZAN_WORKSPACE_DRY_RUN?.trim() === "true" ||
+      process.env.NODE_ENV !== "production"
+        ? "true"
+        : "false",
   },
   /* The API is this project's own: /api/chat/*, /api/leads, /api/pusher/auth,
      /api/agent/* and the WhatsApp webhook are all implemented in app/api, over

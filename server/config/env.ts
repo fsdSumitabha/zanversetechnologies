@@ -81,6 +81,10 @@ const mailSchema = z.object({
   MAIL_TO: z.string().email().optional().or(z.literal("")),
 });
 
+/* zan-workspace's settings (ZAN_WORKSPACE_*) are read in
+   server/config/workspace.ts, apart from this schema, so a gap in Mongo,
+   WhatsApp or Pusher cannot stop a lead or a sign-up reaching it. */
+
 function parse<T extends z.ZodType>(from: T): z.infer<T> {
   const parsed = from.safeParse(process.env);
   if (!parsed.success) {

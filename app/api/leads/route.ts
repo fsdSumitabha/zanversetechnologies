@@ -8,7 +8,6 @@ import {
   forbidden,
   isFormPost,
   isJsonPost,
-  isLocalPath,
   methodNotAllowed,
   ok,
   parseBody,
@@ -19,8 +18,11 @@ import {
   seeOther,
   tooMany,
 } from "@/server/lib/http";
-import { clientIp, rateLimit, type RateLimitResult } from "@/server/lib/rateLimit";
+import { fromAnotherSite, httpUrl, ownReferer } from "@/server/lib/origin";
+import { phoneForWorkspace } from "@/server/lib/phone";
+import { clientIp, rateLimitWithin as limit } from "@/server/lib/rateLimit";
 import { sendLeadConfirmation, sendLeadNotification } from "@/server/services/mail.service";
+import { captureToWorkspace, type LeadFormId, type LeadRecord } from "@/server/services/workspace.service";
 
 /** Nodemailer needs node:net and node:tls, and Mongoose the Node runtime. */
 export const runtime = "nodejs";
@@ -34,28 +36,16 @@ const pageLine = line(500);
 const bodySchema = z.object({
   name: line(80).refine(Boolean),
   email: z.string().trim().max(160).regex(new RegExp(`^${EMAIL_PATTERN}$`), "Enter a valid email address"),
-  phone: line(32).optional(),
+  /** Required on every lead form of both sites: every lead in zan-workspace has a phone. */
+  phone: line(32).refine(Boolean, "We need a phone number to reach you."),
   service: line(120).refine(Boolean),
   interest: line(120).optional(),
   message: z.string().transform((v) => sanitiseMessage(v, 5000)).optional(),
   source: line(80).optional(),
+  /** zan-workspace's name for the form, when the form can say (lib/leads.ts). */
+  form: z.enum(["contact_form", "contact_modal"]).optional(),
   page: pageLine.optional(),
 });
-
-/**
- * rateLimit() with a ceiling on the wait. Mongo takes 10 seconds to report itself
- * unreachable and this route asks three times, which held the team's mail back
- * 20 seconds, long enough for a host to end the function. Past 3 seconds the
- * check counts as passed, as it does when rateLimit() itself gives up.
- */
-function limit(identity: string, scope: string, max: number, windowSeconds: number): Promise<RateLimitResult> {
-  return Promise.race([
-    rateLimit(identity, scope, max, windowSeconds),
-    new Promise<RateLimitResult>((resolve) =>
-      setTimeout(() => resolve({ allowed: true, remaining: 0, retryAfterSeconds: 0 }), 3000),
-    ),
-  ]);
-}
 
 /* ── A plain form post ───────────────────────────────────────────────────── */
 
@@ -66,53 +56,15 @@ const INVALID = "form=invalid";
 const TOO_MANY = `Too many enquiries right now. Please try again in a few minutes, or email us directly at ${site.email}.`;
 const NOT_SENT = `That did not send. Please go back and try again, or email us directly at ${site.email}.`;
 
-function httpUrl(value: string | null): URL | null {
-  if (!value) return null;
-  try {
-    const url = new URL(value);
-    return url.protocol === "https:" || url.protocol === "http:" ? url : null;
-  } catch {
-    return null;
-  }
-}
-
-/** The names this site answers to. Another site's page cannot set any of these on a post. */
-function ownHosts(request: Request): Set<string> {
-  const hosts = new Set([new URL(site.url).host, new URL(request.url).host]);
-  for (const header of ["host", "x-forwarded-host"]) {
-    const value = request.headers.get(header)?.split(",")[0].trim().toLowerCase();
-    if (value) hosts.add(value);
-  }
-  return hosts;
-}
-
-/**
- * Whether a browser sent this from another site's page. The browser writes both
- * headers and a page cannot change them. "same-site" is a sibling subdomain, which
- * has no form of ours either: the forms post to their own origin. A caller with
- * neither header is not a browser on someone else's page, and it passes: an agent
- * or a script speaks for itself, and the limits still apply to it.
- */
-function fromAnotherSite(request: Request): boolean {
-  const fetchSite = request.headers.get("sec-fetch-site");
-  if (fetchSite) return fetchSite === "cross-site" || fetchSite === "same-site";
-  const origin = request.headers.get("origin");
-  if (!origin) return false;
-  const from = httpUrl(origin);
-  return !from || !ownHosts(request).has(from.host);
-}
-
 /**
  * Back to the page that sent a refused post: only ever its path and query string,
  * only when the Referer names this site, and only a path that stays on this site
- * once it is a Location. Nothing in the body is read for this. Anything else goes
- * to the contact page.
+ * once it is a Location (ownReferer). Nothing in the body is read for this.
+ * Anything else goes to the contact page.
  */
 function backToForm(request: Request): Response {
-  const from = httpUrl(request.headers.get("referer"));
-  if (!from || !ownHosts(request).has(from.host) || !isLocalPath(from.pathname)) {
-    return seeOther(`${FORM_PAGE}?${INVALID}`);
-  }
+  const from = ownReferer(request);
+  if (!from) return seeOther(`${FORM_PAGE}?${INVALID}`);
   from.searchParams.set("form", "invalid");
   return seeOther(`${from.pathname}?${from.searchParams}`);
 }
@@ -124,13 +76,41 @@ function pageFromReferer(request: Request): string {
 }
 
 /**
+ * The form, in the names zan-workspace uses for every site's forms
+ * (LeadFormId), from the source this route already has. The enquiry form
+ * says itself whether it was the contact popup.
+ */
+function formOf(lead: Lead): LeadFormId {
+  if (lead.form) return lead.form;
+  if (lead.source === "enquiry_form" || lead.source === "form") return "contact_form";
+  if (lead.source.startsWith("landing:")) return "landing_page_form";
+  if (lead.source === "webmcp") return "webmcp";
+  return "api";
+}
+
+/** The lead as zan-workspace takes it (server/services/workspace.service.ts). */
+function workspaceRecord(lead: Lead): LeadRecord {
+  return {
+    region: site.region,
+    form: formOf(lead),
+    page: lead.page === "unknown" ? null : lead.page,
+    name: lead.name,
+    email: lead.email.toLowerCase(),
+    phone: phoneForWorkspace(lead.phone, site.region),
+    service: lead.service || null,
+    interest: lead.interest || null,
+    message: lead.message || null,
+    chat: null,
+  };
+}
+
+/**
  * A landing page's field holds the national number, with the +971 fixed beside it
  * on the page. The form's script writes it out in full before it posts, so with no
  * script that happens here. A number that is not a UAE one stays as typed: it is
  * still a lead, and it still has an address to reply to.
  */
-function landingPhone(phone: string | undefined): string | undefined {
-  if (!phone) return phone;
+function landingPhone(phone: string): string {
   const national = nationalDigits(phone);
   return isUaePhone(national) ? toDisplay(national) : phone;
 }
@@ -150,6 +130,16 @@ function landingPhone(phone: string | undefined): string | undefined {
  *
  * They count in Mongo and fail open: a Mongo outage slows a lead, but cannot
  * refuse it.
+ *
+ * WHERE A LEAD GOES, in this order:
+ *   1. zan-workspace's /api/integrations/leads, the CRM, as every site's
+ *      leads do (server/services/workspace.service.ts has the contract).
+ *   2. The team's mail.
+ *   3. A confirmation to the visitor.
+ * The second is sent whatever happened to the first. Either one landing means
+ * the lead reached us, so the visitor is told of a failure only when both
+ * fail. zanservices has a route of the same name that does step 1 for its
+ * forms, and sends its mail from the browser.
  *
  * TWO WAYS IN. The forms' script posts JSON and reads JSON back. With no script
  * running (JavaScript off, a script that failed, a press before hydration, a simple
@@ -220,13 +210,24 @@ export const POST = route(async (request: Request) => {
   const everyone = await limit("site", "lead-global", 40, 3600);
   if (!everyone.allowed) return refuseTooMany(everyone.retryAfterSeconds);
 
-  // First and alone. This is the lead: if it fails the visitor is told, and they
-  // must not also have a mail saying it arrived.
+  // 1. zan-workspace, first. At most 4.5 seconds with its retry, so the two
+  //    mails below still fit inside the host's 10-second function limit.
+  const stored = await captureToWorkspace("lead", workspaceRecord(lead), { budgetMs: 4500 });
+  const inCrm = stored.ok && !stored.dryRun;
+  if (!stored.ok && stored.reason !== "not_configured") {
+    logger.error({ reason: stored.reason }, "leads: not stored in zan-workspace");
+  }
+
+  // 2. The team's mail, whatever happened above. Either one landing means the
+  //    lead reached us. Only when both fail is the visitor told, and then they
+  //    must not also have a mail saying it arrived.
   try {
     await sendLeadNotification(lead);
   } catch (error) {
     logger.error({ err: error instanceof Error ? error.message : String(error) }, "leads: team mail failed");
-    return plain ? plainText(502, NOT_SENT) : fail(502, "Your enquiry could not be sent. Please try again.");
+    if (!inCrm) {
+      return plain ? plainText(502, NOT_SENT) : fail(502, "Your enquiry could not be sent. Please try again.");
+    }
   }
 
   // The lead has gone, so nothing below may report a failure to the visitor.
@@ -241,7 +242,7 @@ export const POST = route(async (request: Request) => {
     }
   }
 
-  logger.info({ source: lead.source }, "leads: sent");
+  logger.info({ source: lead.source, inCrm }, "leads: sent");
   return plain ? seeOther("/thank-you") : ok({ sent: true });
 });
 
